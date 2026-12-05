@@ -99,37 +99,79 @@ DMsender_CLI是一个用于发送bilibili弹幕的命令行工具
 - --sendfrom <last|ID>  指定从上次发送进度继续，或从指定 ID 开始发送
 - --retryinterval <MS>  指定重试间隔（毫秒）
 - --autoretryfrequency <N|inf>  指定自动重试次数，或 `inf` 无限重试
+- --action-timeout <MS>  指定交互挂起等待人工回复的超时时间（毫秒，超时后自动退出并保留断点）
 - -h, --help  Print help
+
+# WebUI 后端服务（dmsender-server）
+除命令行工具外，项目现已拆分为 Cargo Workspace 并提供面向前后端分离 WebUI 的多人多账号后端服务 `dmsender-server`：
+- 支持多用户注册/登录（Argon2id + JWT）、每用户独立多 B 站账号管理（AES-256-GCM 静态加密，永不明文回传 Cookie）
+- 支持按 B 站账号/UID 严格互斥调度、单条弹幕状态与 `dmid` 持久化（SQLite）
+- 支持异常实时挂起等待网页回复（严格保序）及可配置超时自动保存断点退出
+- 提供完整 REST + SSE 实时事件流接口，详细文档见 [docs/API.md](docs/API.md)
+
+```bash
+cargo run --release --bin dmsender-server
+```
+
+生产部署模板（systemd、环境变量示例、Nginx 子路径反代示例与 Dockerfile）见 `deploy/` 与仓库根目录 `Dockerfile`。
 
 # 项目文件结构
 ```
+│   .dockerignore
 │   .gitattributes
 │   .gitignore
 │   Cargo.lock
-│   Cargo.toml
+│   Cargo.toml                    # Cargo Workspace 配置
+│   Dockerfile                    # dmsender-server 多阶段容器镜像
 │   LICENSE
 │   README.md
 │
-└───src
-    │   actions.rs                #主行为逻辑
-    │   errors.rs                 #错误处理
-    │   main.rs                   #程序入口
+├───.github/workflows             # CI 检查与多平台自动发版（支持 x.y.z / vx.y.z 标签）
+│       ci.yml
+│       release.yml
+│
+├───deploy                        # 服务端生产部署参考模板
+│       dmsender.env.example
+│       dmsender.service
+│       nginx-subpath.conf.example
+│
+├───docs
+│       API.md                    # WebUI 后端 REST + SSE 接口文档
+│
+└───crates
+    ├───dmsender-core             # 纯异步核心引擎库（无 CLI/Web 依赖）
+    │   └───src
+    │       ├───bili/             # BiliClient、共享 WBI/buvid3 缓存、错误分类
+    │       ├───engine/           # 事件驱动、严格保序发送引擎（支持挂起与超时）
+    │       ├───error.rs          # 结构化错误与 HTTP 状态码映射
+    │       ├───model.rs          # 领域模型（单条状态、脱敏凭据、任务快照）
+    │       ├───store.rs          # 异步 TaskStore trait 与本地 JSON 存储
+    │       ├───validate.rs       # 统一参数校验
+    │       └───xml_parser.rs     # 纯内存 XML 解析
     │
-    ├───cli
-    │       args.rs               #命令结构
-    │       mod.rs
-    │       prompt.rs             #提示选项
+    ├───dmsender-cli              # 命令行前端（产物名 DMsender）
+    │   └───src
+    │       ├───args.rs           # 命令结构
+    │       ├───keyboard.rs       # 键盘控制桥接
+    │       ├───main.rs           # CLI 入口
+    │       ├───prompt.rs         # 交互式提示
+    │       └───runner.rs         # CLI 流程适配
     │
-    └───core
-            api.rs                #网络api
-            mod.rs
-            task.rs               #任务文件结构
-            wbi.rs                #wbi签名
-            xml_parser.rs         #xml解析
+    └───dmsender-server           # 多人多账号 WebUI 后端服务（Axum + SQLite + SSE）
+        └───src
+            ├───auth.rs           # JWT 认证与 SSE Token 提取
+            ├───config.rs         # 环境变量配置
+            ├───crypto.rs         # Argon2id 与 AES-256-GCM 加密
+            ├───db.rs             # SQLite 迁移与 SqliteTaskStore
+            ├───error.rs          # 统一 HTTP 错误响应
+            ├───jobs.rs           # 后台任务调度、账号互斥锁与 SSE 扇出
+            ├───routes/           # auth / accounts / tools / tasks 路由
+            └───main.rs           # 服务入口与优雅停机
 ```
 
 # 安全性
-任务文件中的SESSDATA使用明文存储，请妥善保管！！完成发送后建议即刻销毁
+- **CLI 模式**：本地 JSON 任务文件中的 SESSDATA 使用明文存储，请妥善保管并在发送完成后及时销毁。
+- **Server 模式**：B 站凭据使用 `DMSENDER_MASTER_KEY` 派生的 AES-256-GCM 密钥加密存储于 SQLite，接口永不明文回传；生产部署请务必配置独立的 `DMSENDER_JWT_SECRET` 与 `DMSENDER_MASTER_KEY`。
 
 # LICENSE
 MIT LICENSE

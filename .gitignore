@@ -1,2 +1,14 @@
 /target
 /doc
+/tasks
+
+# Local SQLite database & environment files
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+
+# Future WebUI build & dependencies
+/webui/node_modules
+/webui/dist

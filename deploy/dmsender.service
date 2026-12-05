@@ -1,0 +1,25 @@
+[Unit]
+Description=DMsender WebUI Backend Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/dmsender
+EnvironmentFile=/etc/dmsender/dmsender.env
+ExecStart=/opt/dmsender/dmsender-server
+Restart=always
+RestartSec=3
+# 给内置 10 秒优雅停机预留缓冲，确保重启时活跃任务能保存断点
+TimeoutStopSec=15
+
+# 资源与安全加固（适配 1 GB 轻量云服务器）
+MemoryMax=256M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dmsender
+
+[Install]
+WantedBy=multi-user.target

@@ -64,6 +64,9 @@ pub enum Command {
         /// 创建后发送时的自动重试次数，或 inf 表示无限重试（仅 --sendafter 时有效）
         #[arg(long = "autoretryfrequency")]
         autoretryfrequency: Option<String>,
+        /// 交互挂起等待人工回复的超时时间（毫秒，仅 --sendafter 时有效）
+        #[arg(long = "action-timeout")]
+        action_timeout: Option<u64>,
     },
     /// 选择任务文件发起网络请求发送弹幕
     /// 用法: DMsender send "TASKFILEURL"
@@ -85,5 +88,8 @@ pub enum Command {
         /// 自动重试次数，或 inf 表示无限重试
         #[arg(long = "autoretryfrequency")]
         autoretryfrequency: Option<String>,
+        /// 交互挂起等待人工回复的超时时间（毫秒，超时后自动退出并保留断点）
+        #[arg(long = "action-timeout")]
+        action_timeout: Option<u64>,
     },
 }

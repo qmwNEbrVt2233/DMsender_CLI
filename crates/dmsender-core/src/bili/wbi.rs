@@ -1,9 +1,10 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
+use tokio::sync::RwLock;
 
-use super::api::{http_client, parse_json_response};
-use crate::errors::{AppError, AppResult};
+use crate::bili::client::parse_json_response;
+use crate::error::{AppError, AppResult};
 
 /// WBI 密钥刷新阈值（6 小时）
 const WBI_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -17,7 +18,6 @@ const MIXIN_KEY_ENC_TAB: [usize; 64] = [
 
 /// WBI 密钥对
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct WbiKeys {
     pub img_key: String,
     pub sub_key: String,
@@ -28,10 +28,11 @@ pub struct WbiKeys {
 }
 
 impl WbiKeys {
-    /// 从 nav 接口获取 WBI 密钥
-    pub async fn fetch() -> AppResult<Self> {
-        let client = http_client()?;
-
+    /// 使用指定 HTTP 客户端与 API 基地址从 nav 接口获取 WBI 密钥
+    pub async fn fetch_with_client(
+        client: &reqwest::Client,
+        api_base_url: &str,
+    ) -> AppResult<Self> {
         #[derive(Deserialize)]
         struct NavResponse {
             data: Option<NavData>,
@@ -48,17 +49,17 @@ impl WbiKeys {
             sub_url: String,
         }
 
-        let resp = client
-            .get("https://api.bilibili.com/x/web-interface/nav")
-            .send()
-            .await?;
-
+        let url = format!("{}/x/web-interface/nav", api_base_url.trim_end_matches('/'));
+        let resp = client.get(&url).send().await?;
         let body: NavResponse = parse_json_response(resp).await?;
 
         let wbi_img = body
             .data
             .and_then(|d| d.wbi_img)
-            .ok_or_else(|| AppError::Business("无法获取 WBI 签名密钥".to_string()))?;
+            .ok_or_else(|| AppError::Upstream {
+                code: -1,
+                message: "无法获取 WBI 签名密钥".to_string(),
+            })?;
 
         let img_key = extract_key_from_url(&wbi_img.img_url)?;
         let sub_key = extract_key_from_url(&wbi_img.sub_url)?;
@@ -79,23 +80,80 @@ impl WbiKeys {
     }
 }
 
+/// 可在多任务间并发共享的 WBI 密钥缓存（每 6 小时自动刷新）
+#[derive(Debug, Default)]
+pub struct WbiCache {
+    inner: RwLock<Option<WbiKeys>>,
+}
+
+impl WbiCache {
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(None),
+        }
+    }
+
+    /// 获取有效的 WBI 密钥；未初始化或超过 6 小时时自动刷新。
+    /// 若刷新失败但缓存中存在旧密钥，则降级返回旧密钥避免短暂抖动打断任务。
+    pub async fn get_or_fetch(
+        &self,
+        client: &reqwest::Client,
+        api_base_url: &str,
+    ) -> AppResult<WbiKeys> {
+        {
+            let guard = self.inner.read().await;
+            if let Some(ref keys) = *guard
+                && !keys.is_stale()
+            {
+                return Ok(keys.clone());
+            }
+        }
+
+        let mut guard = self.inner.write().await;
+        if let Some(ref keys) = *guard
+            && !keys.is_stale()
+        {
+            return Ok(keys.clone());
+        }
+
+        match WbiKeys::fetch_with_client(client, api_base_url).await {
+            Ok(fresh) => {
+                *guard = Some(fresh.clone());
+                Ok(fresh)
+            }
+            Err(err) => {
+                if let Some(ref stale) = *guard {
+                    Ok(stale.clone())
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// 主动清空缓存，强制下次请求重新拉取
+    pub async fn invalidate(&self) {
+        let mut guard = self.inner.write().await;
+        *guard = None;
+    }
+}
+
 /// 从 WBI 图片 URL 中提取文件名（即 key）
 fn extract_key_from_url(url: &str) -> AppResult<String> {
-    // URL 格式: https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png
     let trimmed = url.trim();
     let filename = trimmed
         .rsplit('/')
         .next()
         .and_then(|s| s.split('.').next())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::Business(format!("无法解析 WBI URL: {url}")))?;
+        .ok_or_else(|| AppError::Http(format!("无法解析 WBI URL: {url}")))?;
     Ok(filename.to_string())
 }
 
 /// 对 img_key + sub_key 进行字符顺序打乱编码，取前 32 位
 fn get_mixin_key(orig: &[u8]) -> AppResult<String> {
     if orig.len() < MIXIN_KEY_ENC_TAB.len() {
-        return Err(AppError::Business(format!(
+        return Err(AppError::Http(format!(
             "WBI 原始密钥长度不足（期望至少 {} 字节，实际 {} 字节）",
             MIXIN_KEY_ENC_TAB.len(),
             orig.len()
@@ -116,7 +174,6 @@ fn wbi_url_encode(s: &str) -> String {
             if c.is_ascii_alphanumeric() || "-_.~".contains(c) {
                 Some(c.to_string())
             } else if "!'()".contains(c) {
-                // 过滤这些字符（WBI 协议规定）
                 None
             } else {
                 let mut buf = [0u8; 4];
@@ -131,9 +188,7 @@ fn wbi_url_encode(s: &str) -> String {
         .collect::<String>()
 }
 
-/// 为请求参数计算 WBI 签名
-///
-/// 返回 (w_rid, wts) 元组
+/// 为请求参数计算 WBI 签名，返回 `(w_rid, wts)` 元组
 pub fn sign_params(params: &[(&str, String)], mixin_key: &str) -> (String, String) {
     let wts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -141,21 +196,16 @@ pub fn sign_params(params: &[(&str, String)], mixin_key: &str) -> (String, Strin
         .as_secs()
         .to_string();
 
-    // 复制参数列表，添加 wts
     let mut signed_params: Vec<(&str, String)> = params.to_vec();
     signed_params.push(("wts", wts.clone()));
-
-    // 按 key 升序排序
     signed_params.sort_by(|a, b| a.0.cmp(b.0));
 
-    // 拼接为 query string
     let query_string: String = signed_params
         .iter()
         .map(|(k, v)| format!("{}={}", wbi_url_encode(k), wbi_url_encode(v)))
         .collect::<Vec<_>>()
         .join("&");
 
-    // 拼接 mixin_key 并计算 MD5
     let sign_input = query_string + mixin_key;
     let w_rid = format!("{:x}", md5::compute(sign_input.as_bytes()));
 

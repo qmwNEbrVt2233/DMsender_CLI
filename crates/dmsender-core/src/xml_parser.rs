@@ -1,8 +1,9 @@
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use serde::{Deserialize, Serialize};
 
-use super::task::DanmakuTask;
-use crate::errors::{AppError, AppResult};
+use crate::error::{AppError, AppResult};
+use crate::model::{DanmakuStatus, DanmakuTask};
 
 /// XML 解析后的原始弹幕数据
 #[derive(Debug, Clone)]
@@ -32,13 +33,14 @@ struct RawDanmaku {
     has_parse_defaults: bool,
 }
 
-/// XML 解析结果
+/// XML 解析结果（可直接序列化返回给 WebUI 预览）
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParseResult {
     /// 转换后的弹幕任务列表
     pub tasks: Vec<DanmakuTask>,
-    /// 是否存在 mode=7 的高级弹幕
+    /// 最终有效弹幕中是否存在 mode=7 的高级弹幕
     pub has_mode7: bool,
-    /// 按 --remove 规则剔除的弹幕数量（mode, count）
+    /// 按 remove 规则剔除的弹幕数量（mode, count）
     pub removed_modes: Vec<(u8, usize)>,
     /// 严格校验时剔除的弹幕数量
     pub rigor_removed_count: usize,
@@ -46,7 +48,6 @@ pub struct ParseResult {
 
 /// 严格校验单条弹幕数据，返回 true 表示通过
 fn validate_danmaku_rigor(raw: &RawDanmaku, time_offset_ms: Option<i64>) -> bool {
-    // 任何字段在解析时使用了默认值 → 源数据非法，剔除
     if raw.has_parse_defaults {
         return false;
     }
@@ -58,33 +59,28 @@ fn validate_danmaku_rigor(raw: &RawDanmaku, time_offset_ms: Option<i64>) -> bool
         return false;
     }
     let rawstime = (ms_f64 as i64).saturating_add(time_offset_ms.unwrap_or(0));
-    // 文本不能为空
     if raw.text.trim().is_empty() {
         return false;
     }
-    // color: 0 ~ 16777215
     if raw.color > 16_777_215 {
         return false;
     }
-    // size: 10 ~ 127
     if raw.size < 10 || raw.size > 127 {
         return false;
     }
-    // stime: >= 0
     if rawstime < 0 {
         return false;
     }
     true
 }
 
-/// 解析弹幕 XML 文件
+/// 解析弹幕 XML 文本（纯内存操作，不执行磁盘/网络 I/O）
 ///
-/// - 剔除 mode=8 的弹幕（代码弹幕，不可发送）
-/// - 暂时剔除 mode=9 的弹幕（BAS弹幕）
-/// - 检测是否存在 mode=7 的高级弹幕
-/// - 若 rigor=true，额外验证 color/size/stime/文本合法性
-/// - 按 date 字段排序并分配任务 ID
-/// - 若 time_offset_ms 有值，对转换后的 progress 进行 +/- 偏移
+/// - 按 `remove_modes` 规则剔除指定 mode 的弹幕
+/// - 若 `rigor=true`，额外验证 color/size/stime/文本合法性
+/// - 在过滤完成后检测最终有效弹幕中是否存在 mode=7 高级弹幕
+/// - 按 `date` 字段升序排序并从 1 开始分配任务 ID
+/// - 若 `time_offset_ms` 有值，对转换后的 `progress` 进行 +/- 偏移
 pub fn parse_danmaku_xml(
     xml_content: &str,
     rigor: bool,
@@ -95,42 +91,22 @@ pub fn parse_danmaku_xml(
     reader.config_mut().trim_text(true);
 
     let mut raw_danmakus: Vec<RawDanmaku> = Vec::new();
-    let mut has_mode7 = false;
     let mut removed_modes: Vec<(u8, usize)> = Vec::new();
     let mut buf = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Empty(ref e)) => {
-                // 自闭合标签 <d ... />，无文本
-                if e.name().as_ref() == b"d" {
-                    if let Some(mut raw) = parse_d_element_attr(e) {
-                        raw.text = String::new();
-                        classify_and_push(
-                            &mut raw_danmakus,
-                            raw,
-                            &mut has_mode7,
-                            &mut removed_modes,
-                            remove_modes,
-                        );
-                    }
+            Ok(Event::Empty(ref e)) if e.name().as_ref() == b"d" => {
+                if let Some(mut raw) = parse_d_element_attr(e) {
+                    raw.text = String::new();
+                    classify_and_push(&mut raw_danmakus, raw, &mut removed_modes, remove_modes);
                 }
             }
-            Ok(Event::Start(ref e)) => {
-                if e.name().as_ref() == b"d" {
-                    if let Some(mut raw) = parse_d_element_attr(e) {
-                        // 读取文本内容直到 </d>
-                        let text = read_d_text(&mut reader, &mut buf)?;
-                        raw.text = text;
-
-                        classify_and_push(
-                            &mut raw_danmakus,
-                            raw,
-                            &mut has_mode7,
-                            &mut removed_modes,
-                            remove_modes,
-                        );
-                    }
+            Ok(Event::Start(ref e)) if e.name().as_ref() == b"d" => {
+                if let Some(mut raw) = parse_d_element_attr(e) {
+                    let text = read_d_text(&mut reader, &mut buf)?;
+                    raw.text = text;
+                    classify_and_push(&mut raw_danmakus, raw, &mut removed_modes, remove_modes);
                 }
             }
             Ok(Event::Eof) => break,
@@ -157,7 +133,7 @@ pub fn parse_danmaku_xml(
         }
     }
 
-    // 按 date 排序
+    // 按 date 升序排序
     raw_danmakus.sort_by_key(|d| d.date);
 
     // 转换为 DanmakuTask 并分配 ID
@@ -166,7 +142,6 @@ pub fn parse_danmaku_xml(
         .into_iter()
         .enumerate()
         .map(|(idx, raw)| {
-            // stime 单位是秒，progress 单位是毫秒
             let base_progress = if raw.stime.is_finite() {
                 (raw.stime * 1000.0)
                     .round()
@@ -182,9 +157,13 @@ pub fn parse_danmaku_xml(
                 progress: adjusted,
                 color: raw.color,
                 fontsize: raw.size.max(1),
+                status: DanmakuStatus::Pending,
             }
         })
         .collect();
+
+    // 在所有过滤（含 rigor）完成后再判定是否仍包含 mode=7 高级弹幕
+    let has_mode7 = tasks.iter().any(|t| t.mode == 7);
 
     Ok(ParseResult {
         tasks,
@@ -229,7 +208,7 @@ fn parse_p_attribute(p: &str) -> Option<RawDanmaku> {
         Ok(v) => v,
         Err(_) => {
             has_parse_defaults = true;
-            16777215
+            16_777_215
         }
     };
     let date: u64 = match parts[4].trim().parse() {
@@ -269,7 +248,6 @@ fn parse_p_attribute(p: &str) -> Option<RawDanmaku> {
     })
 }
 
-/// 解析 <d> 元素的 p 属性，返回 RawDanmaku（不含 text）
 fn parse_d_element_attr(e: &quick_xml::events::BytesStart) -> Option<RawDanmaku> {
     e.attributes()
         .flatten()
@@ -280,11 +258,9 @@ fn parse_d_element_attr(e: &quick_xml::events::BytesStart) -> Option<RawDanmaku>
         })
 }
 
-/// 根据 mode 分类弹幕：剔除 mode=8/9，记录 mode=7，否则推入列表
 fn classify_and_push(
     danmakus: &mut Vec<RawDanmaku>,
     raw: RawDanmaku,
-    has_mode7: &mut bool,
     removed_modes: &mut Vec<(u8, usize)>,
     remove_modes_rule: &[u8],
 ) {
@@ -296,14 +272,9 @@ fn classify_and_push(
         }
         return;
     }
-
-    if raw.mode == 7 {
-        *has_mode7 = true;
-    }
     danmakus.push(raw);
 }
 
-/// 读取 <d> 标签内的文本内容（同时支持普通文本、CDATA 与非严格实体回退）
 fn read_d_text(reader: &mut Reader<&[u8]>, buf: &mut Vec<u8>) -> AppResult<String> {
     let mut text = String::new();
     loop {
@@ -347,8 +318,8 @@ mod tests {
         assert_eq!(result.stime, 12.5);
         assert_eq!(result.mode, 1);
         assert_eq!(result.size, 25);
-        assert_eq!(result.color, 16777215);
-        assert_eq!(result.date, 1594818540);
+        assert_eq!(result.color, 16_777_215);
+        assert_eq!(result.date, 1_594_818_540);
         assert_eq!(result.pool, 0);
     }
 
@@ -366,7 +337,6 @@ mod tests {
         assert_eq!(result.removed_modes, vec![(8, 1)]);
         assert_eq!(result.tasks[0].msg, "弹幕1");
         assert_eq!(result.tasks[1].msg, "弹幕3");
-        // 按 date 排序后 ID 从 1 开始
         assert_eq!(result.tasks[0].id, 1);
         assert_eq!(result.tasks[1].id, 2);
     }
@@ -410,6 +380,20 @@ mod tests {
     }
 
     #[test]
+    fn test_rigor_removes_invalid_mode7_updates_has_mode7_flag() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<i>
+    <d p="1.0,7,25,16777215,1000,0,hash1,dmid1,1">   </d>
+    <d p="2.0,1,25,16777215,2000,0,hash2,dmid2,1">普通弹幕</d>
+</i>"#;
+
+        let result = parse_danmaku_xml(xml, true, None, &[]).unwrap();
+        assert_eq!(result.rigor_removed_count, 1);
+        assert!(!result.has_mode7);
+        assert_eq!(result.tasks.len(), 1);
+    }
+
+    #[test]
     fn test_stime_to_progress_conversion() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <i>
@@ -417,7 +401,7 @@ mod tests {
 </i>"#;
 
         let result = parse_danmaku_xml(xml, false, None, &[]).unwrap();
-        assert_eq!(result.tasks[0].progress, 5500); // 5.5s → 5500ms
+        assert_eq!(result.tasks[0].progress, 5500);
     }
 
     #[test]
@@ -428,7 +412,7 @@ mod tests {
 </i>"#;
 
         let result = parse_danmaku_xml(xml, false, Some(500), &[]).unwrap();
-        assert_eq!(result.tasks[0].progress, 6000); // 5500 + 500 = 6000ms
+        assert_eq!(result.tasks[0].progress, 6000);
     }
 
     #[test]
@@ -439,7 +423,7 @@ mod tests {
 </i>"#;
 
         let result = parse_danmaku_xml(xml, false, Some(-2000), &[]).unwrap();
-        assert_eq!(result.tasks[0].progress, 3500); // 5500 - 2000 = 3500ms
+        assert_eq!(result.tasks[0].progress, 3500);
     }
 
     #[test]
@@ -450,7 +434,7 @@ mod tests {
 </i>"#;
 
         let result = parse_danmaku_xml(xml, false, Some(-1000), &[]).unwrap();
-        assert_eq!(result.tasks[0].progress, 0); // 不能小于 0
+        assert_eq!(result.tasks[0].progress, 0);
     }
 
     #[test]

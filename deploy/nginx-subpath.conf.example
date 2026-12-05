@@ -1,0 +1,55 @@
+# Nginx 子路径挂载示例：将 DMsender WebUI 与后端 API 统一挂在 /tools/dmsender/ 下
+# 适用于主站 /api/ 已被其他后端占用的场景（生产环境强烈建议配合 HTTPS 使用）
+#
+# 如需启用登录/注册接口限流，可在 nginx.conf 的 http {} 块中加入：
+#   limit_req_zone $binary_remote_addr zone=dmsender_auth:5m rate=10r/m;
+
+location = /tools/dmsender {
+    return 301 /tools/dmsender/;
+}
+
+# 1. 登录/注册接口单独限流（防爆破 + 防止并发 Argon2id 耗尽小内存机器资源）
+location ^~ /tools/dmsender/api/auth/ {
+    # limit_req zone=dmsender_auth burst=5 nodelay;
+    proxy_pass http://127.0.0.1:8082/api/auth/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+
+# 2. SSE 实时事件流：关闭缓冲、延长超时、关闭 access_log 避免 ?token=<jwt> 写入日志
+location ~ ^/tools/dmsender/api/tasks/[^/]+/events$ {
+    rewrite ^/tools/dmsender(/api/.*)$ $1 break;
+    proxy_pass http://127.0.0.1:8082;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    access_log off;
+}
+
+# 3. 常规 REST API（允许最大 20 MB XML 上传；此处不加 ^~ 以便上方 SSE 正则规则生效）
+location /tools/dmsender/api/ {
+    proxy_pass http://127.0.0.1:8082/api/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    client_max_body_size 20m;
+}
+
+# 4. 独立构建的 WebUI 静态资源（支持 SPA 路由回退）
+location ^~ /tools/dmsender/ {
+    alias /var/www/tools/dmsender/;
+    index index.html;
+    try_files $uri $uri/ /tools/dmsender/index.html;
+}
