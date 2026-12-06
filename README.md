@@ -113,6 +113,18 @@ DMsender_CLI是一个用于发送bilibili弹幕的命令行工具
 cargo run --release --bin dmsender-server
 ```
 
+### WebUI 前端（`webui/`）
+仓库内置了基于 Vue 3 + Vite + TypeScript（`pnpm`）的完整 WebUI，支持多用户登录/改密、多 B 站账号管理、XML 解析预览、视频分 P 查询、mode=7 权限预检、SSE 实时日志与异常挂起交互弹窗：
+
+```bash
+cd webui
+pnpm install
+pnpm dev       # 本地热重载开发（自动代理 /api -> 127.0.0.1:8080）
+pnpm build     # 默认根路径构建到 webui/dist（可通过 DMSENDER_STATIC_DIR 直接托管）
+# 子路径挂载构建示例（如挂载在 /tools/dmsender/ 下）：
+# VITE_BASE_PATH=/tools/dmsender/ pnpm build
+```
+
 生产部署模板（systemd、环境变量示例、Nginx 子路径反代示例与 Dockerfile）见 `deploy/` 与仓库根目录 `Dockerfile`。
 
 # 项目文件结构
@@ -137,6 +149,11 @@ cargo run --release --bin dmsender-server
 │
 ├───docs
 │       API.md                    # WebUI 后端 REST + SSE 接口文档
+│
+├───webui                         # Vue 3 + Vite + TypeScript WebUI 前端
+│       package.json
+│       vite.config.ts
+│       src/                      # API 客户端、认证状态、任务/账号/控制台视图
 │
 └───crates
     ├───dmsender-core             # 纯异步核心引擎库（无 CLI/Web 依赖）
